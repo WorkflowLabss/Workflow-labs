@@ -103,35 +103,38 @@ def reserve():
     state = load(STATE, {})
     if metadata['id'] in state:
         raise RuntimeError('Topic already uploaded or reserved')
-    state[metadata['id']] = {'status':'reserved', 'run_id':os.environ.get('GITHUB_RUN_ID'), 'title': metadata['title']}
+    state[metadata['id']] = {'status':'reserved', 'run_id':os.environ.get('GITHUB_RUN_ID')}
     save(STATE, state)
 
 def upload():
     # Private is hard-coded until the owner approves public publishing.
-    config = json.loads(os.environ['YOUTUBE_CREDENTIALS'])
-    body = urllib.parse.urlencode({'client_id':config['client_id'], 'client_secret':config['client_secret'], 'refresh_token':config['refresh_token'], 'grant_type':'refresh_token'}).encode()
-    with request('https://oauth2.googleapis.com/token', body) as res:
-        token = json.load(res)['access_token']
-    print('::add-mask::'+token)
     metadata = load(OUT/'metadata.json')
     state = load(STATE, {})
     entry = state.get(metadata['id'], {})
     if entry.get('status') != 'reserved' or entry.get('run_id') != os.environ.get('GITHUB_RUN_ID'):
         raise RuntimeError('Upload must have a persisted reservation from this run')
+    config = json.loads(os.environ['YOUTUBE_CREDENTIALS'])
+    body = urllib.parse.urlencode({'client_id':config['client_id'], 'client_secret':config['client_secret'], 'refresh_token':config['refresh_token'], 'grant_type':'refresh_token'}).encode()
+    with request('https://oauth2.googleapis.com/token', body) as res:
+        token = json.load(res)['access_token']
+    print('::add-mask::'+token)
     video = OUT/'workflow_lab_short.mp4'
     payload = {'snippet':{'title':metadata['title'], 'description':metadata['description'], 'categoryId':'27'}, 'status':{'privacyStatus':'private','selfDeclaredMadeForKids':False}}
     headers = {'Authorization':'Bearer '+token, 'Content-Type':'application/json; charset=UTF-8', 'X-Upload-Content-Type':'video/mp4', 'X-Upload-Content-Length':str(video.stat().st_size)}
-    with request('https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status', json.dumps(payload).encode(), headers) as res:
+    with request('https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status&notifySubscribers=false', json.dumps(payload).encode(), headers) as res:
         location = res.headers['Location']
+    target = urllib.parse.urlsplit(location)
+    if target.scheme != 'https' or target.netloc not in ('www.googleapis.com','youtube.googleapis.com'):
+        raise RuntimeError('Unexpected upload host. Check Studio.')
     # Never print the resumable session URL or automatically retry an uncertain upload.
     with request(location, video.read_bytes(), {'Authorization':'Bearer '+token,'Content-Type':'video/mp4'}, 'PUT') as res:
         result = json.load(res)
-    state[metadata['id']] = {'status':'uploaded','video_id':result['id'],'privacy':result.get('status',{}).get('privacyStatus'),'run_id':os.environ.get('GITHUB_RUN_ID'),'title':metadata['title']}
+    # This repository and workflow logs can be public. Do not expose private video IDs.
+    if not result.get('id') or result.get('status',{}).get('privacyStatus') != 'private':
+        raise RuntimeError('Unconfirmed private receipt. Inspect YouTube Studio immediately.')
+    state[metadata['id']] = {'status':'uploaded','privacy':'private','run_id':os.environ.get('GITHUB_RUN_ID')}
     save(STATE,state)
-    save(OUT/'upload_result.json',state[metadata['id']])
-    if state[metadata['id']]['privacy'] != 'private':
-        raise RuntimeError('Unexpected privacy status; inspect YouTube Studio immediately')
-    print('Private upload accepted by YouTube: '+result['id'])
+    print('Private upload accepted. Confirm processing and visibility in YouTube Studio.')
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
